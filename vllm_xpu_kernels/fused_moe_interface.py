@@ -14,8 +14,9 @@ except ImportError as e:
     FUSEDMOE_UNAVAILABLE_REASON = str(e)
     FUSEDMOE_AVAILABLE = False
 
-from .moe_utils import (canonical_activation, dequant_fp8_block_act,
-                        dequant_mxfp8, fused_act_quant_applies_swiglu_limit,
+from .moe_utils import (UnfinalizedMoeOutput, canonical_activation,
+                        dequant_fp8_block_act, dequant_mxfp8,
+                        fused_act_quant_applies_swiglu_limit,
                         fused_act_quant_xpu, moe_activation_op,
                         mxfp_scale_padded_rows, quant_act_xpu, ref_fused_moe)
 
@@ -392,7 +393,8 @@ class XpuFusedMoe:
                                            None]] = None,
         output_hook: Optional[Callable[
             [torch.Tensor, torch.Tensor, torch.Tensor], None]] = None,
-    ):
+        finalize: bool = True,
+    ) -> Optional[UnfinalizedMoeOutput]:
         """Run the fused MoE, optionally updating grouped intermediates.
 
         Args:
@@ -402,6 +404,16 @@ class XpuFusedMoe:
             output_hook: Called as ``hook(gemm2_output, act_output, row_map)``
                 right after GEMM2, before routing weights are applied. May
                 modify ``gemm2_output`` in place.
+            finalize: When False, skip the final weighted top-k reduction:
+                ``output`` is left unwritten and the expert-grouped GEMM2
+                output is returned with ``row_map`` instead, so the caller
+                can fuse its own epilogue into the reduction. Supported by
+                the kernel and the reference paths, with or without
+                quantized activations.
+
+        Returns:
+            None when ``finalize`` is True (the result is written to
+            ``output``), otherwise an ``UnfinalizedMoeOutput``.
 
         ``row_map`` has shape ``[num_tokens, top_k]`` and maps each
         token/top-k pair to its row in the expert-grouped tensors; -1 denotes
@@ -416,15 +428,17 @@ class XpuFusedMoe:
                 raise NotImplementedError(
                     "MoE hooks require unquantized activations")
         if self._use_ref:
-            self._apply_ref(output, hidden_states,
-                            topk_weights, topk_ids,
-                            expert_map, a1q_scale,
-                            a2_scale)
+            result = self._apply_ref(output, hidden_states,
+                                     topk_weights, topk_ids,
+                                     expert_map, a1q_scale,
+                                     a2_scale, finalize)
         else:
-            self._apply_kernel(output, hidden_states,
-                               topk_weights, topk_ids,
-                               expert_map, a1q_scale,
-                               a2_scale, activation_hook, output_hook)
+            result = self._apply_kernel(output, hidden_states,
+                                        topk_weights, topk_ids,
+                                        expert_map, a1q_scale,
+                                        a2_scale, activation_hook,
+                                        output_hook, finalize)
+        return None if finalize else result
 
     def _apply_ref(
         self,
@@ -435,6 +449,7 @@ class XpuFusedMoe:
         expert_map=None,
         a1q_scale=None,
         a2_scale=None,
+        finalize=True,
     ):
         return ref_fused_moe(recipe=self.recipe,
                             output=output,
@@ -455,7 +470,8 @@ class XpuFusedMoe:
                             expert_map=expert_map,
                             a1q_scale=a1q_scale,
                             a2_scale=a2_scale,
-                            gemm1_clamp_limit=self.gemm1_clamp_limit)
+                            gemm1_clamp_limit=self.gemm1_clamp_limit,
+                            finalize=finalize)
 
     def _apply_swiglu_limit(self, gemm1_output, limit):
         gemm1_output[:, :self.inter_size].clamp_(max=limit)
@@ -472,6 +488,7 @@ class XpuFusedMoe:
         a2_scale=None,
         activation_hook=None,
         output_hook=None,
+        finalize=True,
     ):
         num_rows, hidden_size = hidden_states.shape
         num_moe_inputs = self.n_experts_per_token * num_rows
@@ -663,6 +680,10 @@ class XpuFusedMoe:
         if output_hook is not None:
             output_hook(gemm2_output, act_output,
                         unpermuted_row_to_permuted_row)
+
+        if not finalize:
+            return UnfinalizedMoeOutput(gemm2_output,
+                                        unpermuted_row_to_permuted_row)
 
         if gemm2_output.dtype != output.dtype:
             gather_output = torch.empty_like(output,
